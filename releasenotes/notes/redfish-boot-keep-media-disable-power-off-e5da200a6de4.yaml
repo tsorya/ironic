@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    Nodes with ``disable_power_off`` set are no longer left without their
+    boot media: the ``redfish-virtual-media`` and ``redfish-https`` boot
+    interfaces now keep the live media and its backing files in place on
+    cleanup instead of ejecting them while the node may still be running
+    from them (the failure described in bug 2160374). The media is only
+    replaced by the next ``prepare`` call, which arms a boot override and
+    reboots the node. Cleanup also arms a one-time disk boot so a reboot
+    after ramdisk teardown cannot boot the stale ramdisk image again.

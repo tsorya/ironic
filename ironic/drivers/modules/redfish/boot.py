@@ -1202,6 +1202,13 @@ class RedfishVirtualMediaBoot(base.BootInterface):
         LOG.debug("Cleaning up deploy boot for "
                   "%(node)s", {'node': task.node.uuid})
         _power_off_unless_disabled(task)
+        if task.node.disable_power_off:
+            # The media is kept in place: a node that must not be powered
+            # off may still be running from it, and the next prepare_*
+            # replaces it before rebooting. Arm a disk boot so the reboot
+            # that may follow this cleanup cannot boot the stale ramdisk
+            # through its pending one-time override.
+            self._set_boot_device(task, boot_devices.DISK)
         self._eject_all(task)
 
     def prepare_instance(self, task):
@@ -1319,6 +1326,12 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                   'virtual USB slot has been found') % task.node.uuid)
 
     def _eject_all(self, task):
+        if task.node.disable_power_off:
+            LOG.debug('Not ejecting virtual media on node %s because '
+                      'disable_power_off is set, the media is kept in place '
+                      'until the next prepare', task.node.uuid)
+            return
+
         managers = redfish_utils.get_system(task.node).managers
 
         _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_CD)
@@ -1597,6 +1610,10 @@ class RedfishHttpsBoot(base.BootInterface):
 
         LOG.debug("Cleaning up deploy boot for "
                   "%(node)s", {'node': task.node.uuid})
+        if task.node.disable_power_off:
+            # Same as virtual media: keep the published image alive and
+            # make sure a reboot after cleanup boots the disk.
+            self._set_boot_device(task, boot_devices.DISK)
         self._clean_up(task)
 
     def prepare_instance(self, task):
@@ -1666,6 +1683,12 @@ class RedfishHttpsBoot(base.BootInterface):
                                  'device': boot_devices.UEFIHTTP})
 
     def _clean_up(self, task):
+        if task.node.disable_power_off:
+            LOG.debug('Not removing the boot ISO of node %s because '
+                      'disable_power_off is set, the image is kept in place '
+                      'until the next prepare', task.node.uuid)
+            return
+
         image_utils.cleanup_iso_image(task)
 
     def clean_up_instance(self, task):

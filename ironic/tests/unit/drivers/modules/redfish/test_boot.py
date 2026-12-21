@@ -1161,12 +1161,14 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
                 task, boot_devices.CDROM, False)
             mock_boot_mode_utils.sync_boot_mode.assert_called_once_with(task)
 
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
     @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
-                       '_eject_all', autospec=True)
+                       '_set_boot_device', autospec=True)
     @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
                        autospec=True)
     def test_clean_up_ramdisk_disable_power_off(
-            self, mock_node_power_action, mock_eject_all):
+            self, mock_node_power_action, mock_set_boot_device,
+            mock_get_system):
         self.node.disable_power_off = True
         self.node.save()
         with task_manager.acquire(self.context, self.node.uuid,
@@ -1175,8 +1177,31 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
 
             task.driver.boot.clean_up_ramdisk(task)
 
+            # The node must not be powered off, the media must stay in
+            # place (nothing touches the BMC), and a disk boot must be
+            # armed so a follow-up reboot cannot boot the stale ramdisk.
             mock_node_power_action.assert_not_called()
-            mock_eject_all.assert_called_once_with(task.driver.boot, task)
+            mock_get_system.assert_not_called()
+            mock_set_boot_device.assert_called_once_with(
+                task, boot_devices.DISK)
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_eject_all_disable_power_off_is_noop(
+            self, mock_get_system, mock_cleanup_iso):
+        # _eject_all must be a no-op for protected nodes: it is called
+        # from clean_up_ramdisk, prepare_instance and clean_up_instance,
+        # and only prepare_* may replace the media.
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.node.provision_state = states.DEPLOYING
+
+            task.driver.boot._eject_all(task)
+
+            mock_get_system.assert_not_called()
+            mock_cleanup_iso.assert_not_called()
 
     @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
                        '_eject_all', autospec=True)
@@ -2733,6 +2758,36 @@ class RedfishHTTPBootTestCase(db_base.DbTestCase):
             self.assertEqual('image-url',
                              task.node.driver_internal_info.get(
                                  'redfish_uefi_http_url'))
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_boot.RedfishHttpsBoot,
+                       '_set_boot_device', autospec=True)
+    def test_clean_up_ramdisk_disable_power_off(
+            self, mock_set_boot_device, mock_cleanup_iso):
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.node.provision_state = states.DEPLOYING
+
+            task.driver.boot.clean_up_ramdisk(task)
+
+            # The published image must stay alive and a disk boot must be
+            # armed so a follow-up reboot cannot boot the stale ramdisk.
+            mock_cleanup_iso.assert_not_called()
+            mock_set_boot_device.assert_called_once_with(
+                task, boot_devices.DISK)
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    def test_clean_up_disable_power_off_keeps_image(
+            self, mock_cleanup_iso):
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.driver.boot._clean_up(task)
+
+            mock_cleanup_iso.assert_not_called()
 
     @mock.patch.object(deploy_utils, 'get_boot_option', lambda node: 'ramdisk')
     def test_parse_driver_info_ramdisk(self):
