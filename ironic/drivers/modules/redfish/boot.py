@@ -900,6 +900,129 @@ def _power_off_unless_disabled(task):
     manager_utils.node_power_action(task, states.POWER_OFF)
 
 
+# Key in driver_internal_info that tracks a deferred eject awaiting
+# trustworthy proof that the previous boot no longer uses the media.
+# See Launchpad #2160374 and the follow-up for disable_power_off.
+_PENDING_EJECT_KEY = 'redfish_vmedia_pending_eject'
+
+
+def _is_protected(task):
+    """Whether the node must never be powered off."""
+    return bool(getattr(task.node, 'disable_power_off', False))
+
+
+def _record_pending_eject(task, reason):
+    """Record current BootProgress as the 'before' observation for a deferred eject.
+
+    The caller has arranged a different boot target (typically DISK) but
+    cannot safely eject the still-mounted virtual media until a warm reset
+    is proven via BootProgress. The observation is stored so a later
+    operation can call :func:`_can_finalize_pending_eject`.
+
+    :returns: True if an observation with a state was stored, False otherwise.
+    """
+    try:
+        system = redfish_utils.get_system(task.node)
+        obs = redfish_utils.get_boot_observation(system)
+        if obs and obs.get('state'):
+            task.node.set_driver_internal_info(_PENDING_EJECT_KEY, {
+                'observation': obs,
+                'reason': reason,
+            })
+            task.node.save()
+            LOG.info("Recorded pending eject for node %(node)s (reason %(reason)s) "
+                     "with boot observation %(obs)s",
+                     {'node': task.node.uuid, 'reason': reason, 'obs': obs})
+            return True
+        LOG.warning("Cannot record pending eject for node %(node)s: "
+                    "BootProgress observation unavailable (%(obs)s); "
+                    "eject will remain deferred until observation is available",
+                    {'node': task.node.uuid, 'obs': obs})
+        # Still store the empty observation so callers know to keep media.
+        task.node.set_driver_internal_info(_PENDING_EJECT_KEY, {
+            'observation': obs,
+            'reason': reason,
+        })
+        task.node.save()
+        return False
+    except Exception as e:
+        LOG.warning("Failed to record boot observation for pending eject on "
+                    "node %(node)s: %(error)s; keeping live media",
+                    {'node': task.node.uuid, 'error': e})
+        return False
+
+
+def _can_finalize_pending_eject(task):
+    """Whether a previously deferred eject can now be finalized.
+
+    Trustworthy evidence is a BootProgress transition that proves the host
+    has reset since the pending observation was recorded (see
+    :func:`ironic.drivers.modules.redfish.utils.boot_changed_since`). Power
+    state alone, elapsed time, or reset acceptance are not sufficient.
+
+    :returns: True if no pending eject exists or the host is proven to have
+        reset, False if the live media must be retained.
+    """
+    pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+    if not pending:
+        return True
+    before = pending.get('observation')
+    if not before or not before.get('state'):
+        LOG.warning("Pending eject for node %(node)s has no valid before "
+                    "observation %(pending)s; cannot prove reboot, keeping media",
+                    {'node': task.node.uuid, 'pending': pending})
+        return False
+    try:
+        system = redfish_utils.get_system(task.node)
+        current = redfish_utils.get_boot_observation(system)
+        if redfish_utils.boot_changed_since(before, current):
+            LOG.info("Reboot proven for node %(node)s via BootProgress "
+                     "transition %(before)s -> %(current)s, safe to finalize eject",
+                     {'node': task.node.uuid, 'before': before, 'current': current})
+            return True
+        LOG.info("Reboot not yet proven for node %(node)s (before %(before)s, "
+                 "current %(current)s); keeping live media",
+                 {'node': task.node.uuid, 'before': before, 'current': current})
+        return False
+    except Exception as e:
+        LOG.warning("Failed to check BootProgress for node %(node)s: %(error)s; "
+                    "keeping live media",
+                    {'node': task.node.uuid, 'error': e})
+        return False
+
+
+def _clear_pending_eject(task):
+    if task.node.driver_internal_info.get(_PENDING_EJECT_KEY):
+        task.node.del_driver_internal_info(_PENDING_EJECT_KEY)
+        task.node.save()
+
+
+def _arrange_disk_boot_if_possible(task, boot_interface):
+    """Try to set boot device to DISK for a protected node.
+
+    Uses the smallest Redfish override (no BootSourceOverrideMode touch
+    unless the vendor requires it). Returns True if the override was
+    accepted, False if it failed or the target is unavailable.
+
+    :returns: True if disk boot was arranged, False otherwise.
+    """
+    try:
+        if hasattr(boot_interface, '_apply_boot_device'):
+            boot_interface._apply_boot_device(task, boot_devices.DISK,
+                                              persistent=False)
+        else:
+            manager_utils.node_set_boot_device(task, boot_devices.DISK,
+                                               persistent=False)
+        LOG.info("Arranged disk boot for protected node %(node)s",
+                 {'node': task.node.uuid})
+        return True
+    except Exception as e:
+        LOG.warning("Failed to arrange disk boot for protected node %(node)s: "
+                    "%(error)s; keeping live media",
+                    {'node': task.node.uuid, 'error': e})
+        return False
+
+
 class RedfishVirtualMediaBoot(base.BootInterface):
     """Virtual media boot interface over Redfish.
 
@@ -1109,6 +1232,45 @@ class RedfishVirtualMediaBoot(base.BootInterface):
             ramdisk_params['ipa-agent-token'] = \
                 node.driver_internal_info['agent_secret_token']
 
+        # For protected nodes, do not overwrite or eject a still-mounted
+        # ISO before trustworthy proof that the previous boot has left it.
+        # This protects in-use media and backing files (Launchpad #2160374
+        # follow-up). If replacement is blocked, raise explicitly rather
+        # than declaring success with stale media.
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending and not _can_finalize_pending_eject(task):
+                raise exception.InstanceDeployFailure(
+                    _("Cannot prepare ramdisk for protected node %(node)s: "
+                      "previous boot media still in use and reboot not yet "
+                      "proven (pending %(pending)s). Reboot to disk first and "
+                      "wait for BootProgress reset proof.") %
+                    {'node': task.node.uuid, 'pending': pending})
+            # If any CD media is still inserted without a proven reboot, be
+            # conservative: PowerState=On alone does not prove a different boot.
+            try:
+                if _has_vmedia_device(managers, sushy.VIRTUAL_MEDIA_CD,
+                                      inserted=True, system=system):
+                    LOG.warning("Prepare ramdisk requested for protected node "
+                                "%(node)s with media still inserted and no "
+                                "proven reboot; arranging disk boot and deferring "
+                                "new media insertion (blocked combination)",
+                                {'node': task.node.uuid})
+                    if _arrange_disk_boot_if_possible(task, self):
+                        _record_pending_eject(
+                            task, reason='prepare_ramdisk_blocked_media_in_use')
+                    raise exception.InstanceDeployFailure(
+                        _("Protected node %(node)s has live virtual media still "
+                          "inserted; reboot to disk and prove reset via "
+                          "BootProgress before preparing new ramdisk.") %
+                        {'node': task.node.uuid})
+            except exception.IronicException:
+                raise
+            except Exception as e:
+                LOG.debug("Media check failed for protected node %(node)s in "
+                          "prepare_ramdisk: %(error)s",
+                          {'node': task.node.uuid, 'error': e})
+
         _power_off_unless_disabled(task)
 
         deploy_nic_mac = deploy_utils.get_single_nic_with_vif_port_id(task)
@@ -1201,6 +1363,44 @@ class RedfishVirtualMediaBoot(base.BootInterface):
 
         LOG.debug("Cleaning up deploy boot for "
                   "%(node)s", {'node': task.node.uuid})
+        if _is_protected(task):
+            # For nodes that must not be powered off, ejecting the live ISO
+            # while the host is still running from it can corrupt the guest
+            # filesystem (Launchpad #2160374). Preserve ordinary
+            # power-off-before-eject for normal nodes; for protected nodes
+            # arrange a disk boot target when available and retain the media
+            # and backing files until a trustworthy reboot is proven.
+            # BootProgress can prove selected reset transitions, but not boot
+            # source; PowerState=On alone, elapsed sleeps, or reset acceptance
+            # cannot prove a safe eject. Keep live media on reboot-disabled,
+            # failure, missing boot target, or ambiguous evidence.
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending:
+                if _can_finalize_pending_eject(task):
+                    _clear_pending_eject(task)
+                    LOG.info("Finalizing deferred eject for protected node "
+                             "%(node)s after proven reboot",
+                             {'node': task.node.uuid})
+                    # Now safe to eject; host has left the previous boot.
+                    self._eject_all(task)
+                    return
+                LOG.info("Keeping live media for protected node %(node)s: "
+                         "reboot not yet proven (pending %(pending)s)",
+                         {'node': task.node.uuid, 'pending': pending})
+                return
+            # No pending eject yet: arrange disk boot and defer.
+            # If inspection will not reboot (e.g. [inspector]power_off=False
+            # or fast-track), we must keep live media anyway.
+            if not _arrange_disk_boot_if_possible(task, self):
+                LOG.warning("Cannot arrange disk boot for protected node "
+                            "%(node)s; keeping live media and backing files",
+                            {'node': task.node.uuid})
+                return
+            _record_pending_eject(task, reason='clean_up_ramdisk')
+            LOG.info("Retained virtual media for protected node %(node)s "
+                     "pending reboot verification (boot set to disk)",
+                     {'node': task.node.uuid})
+            return
         _power_off_unless_disabled(task)
         self._eject_all(task)
 
@@ -1225,6 +1425,74 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                  'BIOS' boot mode.
         """
         node = task.node
+
+        # For protected nodes, ejecting a still-mounted ISO before a proven
+        # reboot can corrupt the running OS (Launchpad #2160374). Check
+        # whether a deferred eject is still pending or media is still inserted
+        # without proof that the previous boot has left it.
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending and not _can_finalize_pending_eject(task):
+                raise exception.InstanceDeployFailure(
+                    _("Cannot prepare instance for protected node %(node)s: "
+                      "previous boot media still in use and reboot not yet "
+                      "proven (pending %(pending)s). Reboot to disk first and "
+                      "wait for BootProgress reset proof.") %
+                    {'node': task.node.uuid, 'pending': pending})
+            # Probe current vmedia insertion without pending marker.
+            try:
+                _sys = redfish_utils.get_system(task.node)
+                _mgrs = _sys.managers
+                if _has_vmedia_device(_mgrs, sushy.VIRTUAL_MEDIA_CD,
+                                      inserted=True, system=_sys):
+                    # Media still inserted and no proven reboot. Determine
+                    # whether the new boot target is disk (safe to defer)
+                    # or a new vmedia image (blocked).
+                    _boot_option = deploy_utils.get_boot_option(node)
+                    _iwdi = node.driver_internal_info.get('is_whole_disk_image')
+                    _root_uuid = node.driver_internal_info.get('root_uuid_or_disk_id')
+                    _intends_disk = (
+                        _boot_option == "local" or _iwdi or
+                        (not _root_uuid and task.driver.storage.should_write_image(task))
+                    )
+                    if _intends_disk:
+                        LOG.info("Retaining live media for protected node "
+                                 "%(node)s while preparing disk boot; "
+                                 "deferring eject until reboot proven",
+                                 {'node': task.node.uuid})
+                        # Arrange disk boot, record pending for the old media,
+                        # and do not eject now. The host will reboot to disk;
+                        # the old ISO can be finalized on the next proven reboot.
+                        _arrange_disk_boot_if_possible(task, self)
+                        _record_pending_eject(task,
+                                              reason='prepare_instance_disk_deferred')
+                        boot_mode_utils.sync_boot_mode(task)
+                        boot_mode_utils.configure_secure_boot_if_needed(task)
+                        self._apply_boot_device(task, boot_devices.DISK,
+                                                persistent=True)
+                        LOG.debug("Node %(node)s set to boot from local %(device)s (protected deferred)",
+                                  {'node': task.node.uuid, 'device': boot_devices.DISK})
+                        return
+                    LOG.warning("Prepare instance blocked for protected node "
+                                "%(node)s: live media still inserted and new "
+                                "boot requires virtual media; reboot to disk "
+                                "first (blocked combination)",
+                                {'node': task.node.uuid})
+                    if _arrange_disk_boot_if_possible(task, self):
+                        _record_pending_eject(
+                            task, reason='prepare_instance_blocked_media_in_use')
+                    raise exception.InstanceDeployFailure(
+                        _("Protected node %(node)s has live virtual media still "
+                          "inserted; reboot to disk and prove reset via "
+                          "BootProgress before preparing new virtual media boot. "
+                          "This combination is explicitly blocked rather than "
+                          "claiming success.") % {'node': task.node.uuid})
+            except exception.IronicException:
+                raise
+            except Exception as e:
+                LOG.debug("Media probe failed for protected node %(node)s in "
+                          "prepare_instance: %(error)s",
+                          {'node': task.node.uuid, 'error': e})
 
         self._eject_all(task)
 
@@ -1319,6 +1587,58 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                   'virtual USB slot has been found') % task.node.uuid)
 
     def _eject_all(self, task):
+        # For protected nodes, only eject when we have trustworthy evidence
+        # that the previous boot no longer uses the media (BootProgress reset
+        # proven). Otherwise retain media and backing files.
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending:
+                if not _can_finalize_pending_eject(task):
+                    LOG.info("Deferring eject for protected node %(node)s: "
+                             "reboot not yet proven (pending %(pending)s)",
+                             {'node': task.node.uuid, 'pending': pending})
+                    return
+                _clear_pending_eject(task)
+                LOG.info("Finalizing deferred eject for protected node %(node)s",
+                         {'node': task.node.uuid})
+            else:
+                # No pending recorded: this is a direct eject request (e.g.
+                # from prepare_* or clean_up_instance). For protected nodes
+                # with no proven reboot, be conservative and defer unless
+                # the caller has already arranged a different boot target.
+                # The clean_up_ramdisk path above already handled the
+                # arrange-disk-and-record case; other callers will hit this
+                # and should explicitly handle the blocked replacement.
+                # To preserve the tested deploy flow (disk boot), allow
+                # eject when the requested boot option is local/disk, but
+                # still retain the backing file until proven.
+                # For now, retain and require explicit handling.
+                # Check if virtual media is currently inserted: if not, safe.
+                try:
+                    system = redfish_utils.get_system(task.node)
+                    managers = system.managers
+                    if _has_vmedia_device(managers, sushy.VIRTUAL_MEDIA_CD,
+                                          inserted=True, system=system):
+                        # Media is inserted and host is ON; without a pending
+                        # marker we cannot prove it is no longer in use.
+                        LOG.warning("Eject requested for protected node %(node)s "
+                                    "with media still inserted and no proven "
+                                    "reboot; retaining media and backing files. "
+                                    "If replacement is required, arrange disk "
+                                    "boot and record pending eject first.",
+                                    {'node': task.node.uuid})
+                        # Do not eject; backing file retention is handled by
+                        # skipping cleanup_iso_image below.
+                        return
+                except Exception as e:
+                    LOG.debug("Could not probe vmedia for protected node %(node)s "
+                              "in _eject_all deferral check: %(error)s",
+                              {'node': task.node.uuid, 'error': e})
+            # Proven or no media: proceed to eject, but for protected we still
+            # need to handle backing file only after proven. Since we cleared
+            # pending or had none but media not inserted, safe to clean.
+            # Fall through to normal eject.
+
         managers = redfish_utils.get_system(task.node).managers
 
         _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_CD)
@@ -1330,15 +1650,28 @@ class RedfishVirtualMediaBoot(base.BootInterface):
             _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK)
             _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_FLOPPY)
 
-            image_utils.cleanup_floppy_image(task)
+            # For protected nodes, retain floppy backing file unless proven.
+            if not _is_protected(task) or _can_finalize_pending_eject(task):
+                image_utils.cleanup_floppy_image(task)
+            else:
+                LOG.info("Retaining floppy image for protected node %(node)s "
+                         "pending reboot proof", {'node': task.node.uuid})
 
         boot_option = deploy_utils.get_boot_option(task.node)
         if (boot_option == 'ramdisk'
                 and task.node.instance_info.get('configdrive') is not None):
             _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK)
-            image_utils.cleanup_disk_image(task, prefix='configdrive')
+            if not _is_protected(task) or _can_finalize_pending_eject(task):
+                image_utils.cleanup_disk_image(task, prefix='configdrive')
+            else:
+                LOG.info("Retaining configdrive image for protected node %(node)s",
+                         {'node': task.node.uuid})
 
-        image_utils.cleanup_iso_image(task)
+        if not _is_protected(task) or _can_finalize_pending_eject(task):
+            image_utils.cleanup_iso_image(task)
+        else:
+            LOG.info("Retaining ISO backing file for protected node %(node)s "
+                     "pending reboot proof", {'node': task.node.uuid})
 
     def clean_up_instance(self, task):
         """Cleans up the boot of instance.
@@ -1351,6 +1684,43 @@ class RedfishVirtualMediaBoot(base.BootInterface):
         """
         LOG.debug("Cleaning up instance boot for "
                   "%(node)s", {'node': task.node.uuid})
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending:
+                if _can_finalize_pending_eject(task):
+                    _clear_pending_eject(task)
+                    LOG.info("Finalizing deferred instance eject for protected "
+                             "node %(node)s after proven reboot",
+                             {'node': task.node.uuid})
+                    self._eject_all(task)
+                    boot_mode_utils.deconfigure_secure_boot_if_needed(task)
+                    return
+                LOG.info("Keeping instance media for protected node %(node)s: "
+                         "reboot not yet proven (pending %(pending)s)",
+                         {'node': task.node.uuid, 'pending': pending})
+                return
+            # No pending: arrange disk and defer if media still inserted.
+            try:
+                _sys = redfish_utils.get_system(task.node)
+                _mgrs = _sys.managers
+                if _has_vmedia_device(_mgrs, sushy.VIRTUAL_MEDIA_CD,
+                                      inserted=True, system=_sys):
+                    if not _arrange_disk_boot_if_possible(task, self):
+                        LOG.warning("Cannot arrange disk boot for protected node "
+                                    "%(node)s in clean_up_instance; keeping media",
+                                    {'node': task.node.uuid})
+                        return
+                    _record_pending_eject(task, reason='clean_up_instance')
+                    LOG.info("Retained instance media for protected node %(node)s "
+                             "pending reboot proof (boot set to disk)",
+                             {'node': task.node.uuid})
+                    boot_mode_utils.deconfigure_secure_boot_if_needed(task)
+                    return
+            except Exception as e:
+                LOG.debug("Probe failed for protected node %(node)s in "
+                          "clean_up_instance: %(error)s",
+                          {'node': task.node.uuid, 'error': e})
+            # No media inserted or probe failed: safe to eject
         self._eject_all(task)
         boot_mode_utils.deconfigure_secure_boot_if_needed(task)
 
@@ -1555,6 +1925,15 @@ class RedfishHttpsBoot(base.BootInterface):
             ramdisk_params['ipa-agent-token'] = \
                 node.driver_internal_info['agent_secret_token']
 
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending and not _can_finalize_pending_eject(task):
+                raise exception.InstanceDeployFailure(
+                    _("Cannot prepare ramdisk for protected node %(node)s: "
+                      "previous boot media still in use and reboot not yet "
+                      "proven (pending %(pending)s).") %
+                    {'node': task.node.uuid, 'pending': pending})
+
         _power_off_unless_disabled(task)
 
         deploy_nic_mac = deploy_utils.get_single_nic_with_vif_port_id(task)
@@ -1597,6 +1976,30 @@ class RedfishHttpsBoot(base.BootInterface):
 
         LOG.debug("Cleaning up deploy boot for "
                   "%(node)s", {'node': task.node.uuid})
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending:
+                if _can_finalize_pending_eject(task):
+                    _clear_pending_eject(task)
+                    LOG.info("Finalizing deferred ISO cleanup for protected "
+                             "node %(node)s after proven reboot",
+                             {'node': task.node.uuid})
+                    self._clean_up(task)
+                    return
+                LOG.info("Retaining ISO for protected node %(node)s: reboot "
+                         "not yet proven (pending %(pending)s)",
+                         {'node': task.node.uuid, 'pending': pending})
+                return
+            if not _arrange_disk_boot_if_possible(task, self):
+                LOG.warning("Cannot arrange disk boot for protected HTTPS node "
+                            "%(node)s; retaining ISO",
+                            {'node': task.node.uuid})
+                return
+            _record_pending_eject(task, reason='clean_up_ramdisk_https')
+            LOG.info("Retained ISO for protected HTTPS node %(node)s pending "
+                     "reboot proof (boot set to disk)",
+                     {'node': task.node.uuid})
+            return
         self._clean_up(task)
 
     def prepare_instance(self, task):
@@ -1622,6 +2025,25 @@ class RedfishHttpsBoot(base.BootInterface):
                  'BIOS' boot mode.
         """
         node = task.node
+
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending and not _can_finalize_pending_eject(task):
+                # For HTTPS, cleaning up previous ISO before proven reboot
+                # would remove backing file still needed for UEFI HTTP boot
+                # shutdown. Block new prepare until reboot proven.
+                boot_option = deploy_utils.get_boot_option(node)
+                iwdi = node.driver_internal_info.get('is_whole_disk_image')
+                intends_disk = (boot_option == "local" or iwdi)
+                if not intends_disk:
+                    raise exception.InstanceDeployFailure(
+                        _("Cannot prepare instance for protected HTTPS node "
+                          "%(node)s: previous ISO still in use and reboot not "
+                          "yet proven (pending %(pending)s).") %
+                        {'node': task.node.uuid, 'pending': pending})
+                LOG.info("Deferring ISO cleanup for protected HTTPS node "
+                         "%(node)s pending reboot proof, but proceeding with "
+                         "disk boot", {'node': task.node.uuid})
 
         self._clean_up(task)
 
@@ -1666,6 +2088,18 @@ class RedfishHttpsBoot(base.BootInterface):
                                  'device': boot_devices.UEFIHTTP})
 
     def _clean_up(self, task):
+        if _is_protected(task):
+            pending = task.node.driver_internal_info.get(_PENDING_EJECT_KEY)
+            if pending and not _can_finalize_pending_eject(task):
+                LOG.info("Retaining ISO for protected HTTPS node %(node)s: "
+                         "reboot not yet proven (pending %(pending)s)",
+                         {'node': task.node.uuid, 'pending': pending})
+                return
+            if pending and _can_finalize_pending_eject(task):
+                _clear_pending_eject(task)
+                LOG.info("Finalizing deferred ISO cleanup for protected node "
+                         "%(node)s after proven reboot",
+                         {'node': task.node.uuid})
         image_utils.cleanup_iso_image(task)
 
     def clean_up_instance(self, task):

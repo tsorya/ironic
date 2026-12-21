@@ -1165,10 +1165,16 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
                        '_eject_all', autospec=True)
     @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
                        autospec=True)
+    @mock.patch.object(redfish_boot, '_arrange_disk_boot_if_possible',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_record_pending_eject',
+                       autospec=True)
     def test_clean_up_ramdisk_disable_power_off(
-            self, mock_node_power_action, mock_eject_all):
+            self, mock_record_pending, mock_arrange_disk,
+            mock_node_power_action, mock_eject_all):
         self.node.disable_power_off = True
         self.node.save()
+        mock_arrange_disk.return_value = True
         with task_manager.acquire(self.context, self.node.uuid,
                                   shared=True) as task:
             task.node.provision_state = states.DEPLOYING
@@ -1176,7 +1182,88 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
             task.driver.boot.clean_up_ramdisk(task)
 
             mock_node_power_action.assert_not_called()
+            # For protected nodes, live media is retained pending reboot proof
+            # (Launchpad #2160374 follow-up): disk boot is arranged and eject
+            # is deferred, not performed immediately.
+            mock_eject_all.assert_not_called()
+            mock_arrange_disk.assert_called_once_with(task, task.driver.boot)
+            mock_record_pending.assert_called_once_with(task, reason='clean_up_ramdisk')
+
+    @mock.patch.object(redfish_boot, '_can_finalize_pending_eject',
+                       autospec=True)
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_eject_all', autospec=True)
+    def test_clean_up_ramdisk_protected_pending_proven_finalizes(
+            self, mock_eject_all, mock_can_finalize):
+        self.node.disable_power_off = True
+        self.node.save()
+        mock_can_finalize.return_value = True
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.node.set_driver_internal_info(
+                redfish_boot._PENDING_EJECT_KEY,
+                {'observation': {'state': 'OSRunning'}, 'reason': 'clean_up_ramdisk'})
+            task.node.save()
+            task.driver.boot.clean_up_ramdisk(task)
+            mock_can_finalize.assert_called_once()
             mock_eject_all.assert_called_once_with(task.driver.boot, task)
+            self.assertNotIn(redfish_boot._PENDING_EJECT_KEY,
+                             task.node.driver_internal_info)
+
+    @mock.patch.object(redfish_boot, '_can_finalize_pending_eject',
+                       autospec=True)
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_eject_all', autospec=True)
+    def test_clean_up_ramdisk_protected_pending_not_proven_keeps_media(
+            self, mock_eject_all, mock_can_finalize):
+        self.node.disable_power_off = True
+        self.node.save()
+        mock_can_finalize.return_value = False
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.node.set_driver_internal_info(
+                redfish_boot._PENDING_EJECT_KEY,
+                {'observation': {'state': 'OSRunning'}, 'reason': 'clean_up_ramdisk'})
+            task.node.save()
+            task.driver.boot.clean_up_ramdisk(task)
+            mock_can_finalize.assert_called_once()
+            mock_eject_all.assert_not_called()
+            self.assertIn(redfish_boot._PENDING_EJECT_KEY,
+                          task.node.driver_internal_info)
+
+    @mock.patch.object(redfish_boot, '_arrange_disk_boot_if_possible',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_record_pending_eject',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_has_vmedia_device',
+                       autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
+                       autospec=True)
+    def test_prepare_ramdisk_protected_blocked_when_media_still_inserted(
+            self, mock_power_action, mock_has_vmedia, mock_record,
+            mock_arrange):
+        self.node.disable_power_off = True
+        self.node.save()
+        mock_has_vmedia.return_value = True
+        mock_arrange.return_value = True
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            task.node.provision_state = states.DEPLOYING
+            # Mock dependencies for prepare_ramdisk
+            with mock.patch.object(redfish_boot, '_parse_driver_info',
+                                   return_value={}), \
+                 mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                                   '_validate_vendor', autospec=True), \
+                 mock.patch.object(redfish_utils, 'get_system') as mock_get_sys:
+                mock_system = mock.MagicMock()
+                mock_system.managers = []
+                mock_get_sys.return_value = mock_system
+                # Expect blocked
+                self.assertRaises(exception.InstanceDeployFailure,
+                                  task.driver.boot.prepare_ramdisk,
+                                  task, {})
+                mock_arrange.assert_called_once_with(task, task.driver.boot)
+                mock_record.assert_called_once()
 
     @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
                        '_eject_all', autospec=True)
