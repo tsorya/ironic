@@ -882,6 +882,31 @@ def _image_publisher_settings():
     )
 
 
+def _power_off_unless_disabled(task):
+    """Power off the node before changing its boot media, if allowed.
+
+    Nodes with ``disable_power_off`` must never be powered off. For them the
+    boot device and virtual media are changed while the node is running, and
+    the caller's subsequent reboot (a warm reset for such nodes) boots the
+    new media.
+
+    :param task: A TaskManager instance containing the node to act on.
+    """
+    if task.node.disable_power_off:
+        # A power-off normally wipes the agent state and prevents fast track
+        # from skipping the reboot into the new boot media. Do the equivalent
+        # explicitly, and block fast track until the caller reboots: the old
+        # agent is still running and may heartbeat again before then.
+        manager_utils.wipe_internal_info_on_power_off(task.node)
+        task.node.set_driver_internal_info('fast_track_invalidated', True)
+        task.node.save()
+        LOG.debug('Not powering off node %s because disable_power_off is '
+                  'set, the boot media will be changed while it is running',
+                  task.node.uuid)
+        return
+    manager_utils.node_power_action(task, states.POWER_OFF)
+
+
 class RedfishVirtualMediaBoot(base.BootInterface):
     """Virtual media boot interface over Redfish.
 
@@ -1091,7 +1116,7 @@ class RedfishVirtualMediaBoot(base.BootInterface):
             ramdisk_params['ipa-agent-token'] = \
                 node.driver_internal_info['agent_secret_token']
 
-        manager_utils.node_power_action(task, states.POWER_OFF)
+        _power_off_unless_disabled(task)
 
         deploy_nic_mac = deploy_utils.get_single_nic_with_vif_port_id(task)
         if deploy_nic_mac is not None:
@@ -1183,7 +1208,7 @@ class RedfishVirtualMediaBoot(base.BootInterface):
 
         LOG.debug("Cleaning up deploy boot for "
                   "%(node)s", {'node': task.node.uuid})
-        manager_utils.node_power_action(task, states.POWER_OFF)
+        _power_off_unless_disabled(task)
         self._eject_all(task)
 
     def prepare_instance(self, task):
@@ -1303,7 +1328,17 @@ class RedfishVirtualMediaBoot(base.BootInterface):
     def _eject_all(self, task):
         managers = redfish_utils.get_system(task.node).managers
 
-        _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_CD)
+        if task.node.disable_power_off:
+            # A node that must not be powered off may still be running
+            # from its boot media. Keep the CD and its backing image until
+            # the next prepare, where replacing them is followed by a
+            # reboot. Removable media and config drives are only read at
+            # boot and can still be cleaned up.
+            LOG.debug('Not ejecting the boot media of node %s because '
+                      'disable_power_off is set', task.node.uuid)
+        else:
+            _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_CD)
+            image_utils.cleanup_iso_image(task)
         config_via_removable = (
             task.node.driver_info.get('config_via_removable')
             or task.node.driver_info.get('config_via_floppy')
@@ -1319,8 +1354,6 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                 and task.node.instance_info.get('configdrive') is not None):
             _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK)
             image_utils.cleanup_disk_image(task, prefix='configdrive')
-
-        image_utils.cleanup_iso_image(task)
 
     def clean_up_instance(self, task):
         """Cleans up the boot of instance.
@@ -1537,7 +1570,7 @@ class RedfishHttpsBoot(base.BootInterface):
             ramdisk_params['ipa-agent-token'] = \
                 node.driver_internal_info['agent_secret_token']
 
-        manager_utils.node_power_action(task, states.POWER_OFF)
+        _power_off_unless_disabled(task)
 
         deploy_nic_mac = deploy_utils.get_single_nic_with_vif_port_id(task)
         if deploy_nic_mac is not None:
@@ -1648,6 +1681,12 @@ class RedfishHttpsBoot(base.BootInterface):
                                  'device': boot_devices.UEFIHTTP})
 
     def _clean_up(self, task):
+        if task.node.disable_power_off:
+            LOG.debug('Not removing the boot ISO of node %s because '
+                      'disable_power_off is set, the image is kept in place '
+                      'until the next prepare', task.node.uuid)
+            return
+
         image_utils.cleanup_iso_image(task)
 
     def clean_up_instance(self, task):

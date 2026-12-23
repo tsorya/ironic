@@ -2670,6 +2670,70 @@ class FastTrackTestCase(db_base.DbTestCase):
                 self.context, self.node.uuid, shared=False) as task:
             self.assertTrue(conductor_utils.is_fast_track(task))
 
+    def test_is_fast_track_invalidated(self, mock_get_power):
+        mock_get_power.return_value = states.POWER_ON
+        self.node.set_driver_internal_info('fast_track_invalidated', True)
+        self.node.save()
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            self.assertFalse(conductor_utils.is_fast_track(task))
+
+    def test_wipe_internal_info_on_power_off_keeps_fast_track_invalidation(
+            self, mock_get_power):
+        self.node.set_driver_internal_info('fast_track_invalidated', True)
+        conductor_utils.wipe_internal_info_on_power_off(self.node)
+        self.assertIn('fast_track_invalidated',
+                      self.node.driver_internal_info)
+
+    @mock.patch.object(fake.FakePower, 'reboot', autospec=True)
+    def test_failed_reboot_keeps_fast_track_invalidation(
+            self, mock_reboot, mock_get_power):
+        mock_get_power.return_value = states.POWER_ON
+        mock_reboot.side_effect = RuntimeError('rejected')
+        self.node.set_driver_internal_info('fast_track_invalidated', True)
+        self.node.save()
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            self.assertRaises(RuntimeError,
+                              conductor_utils.node_power_action,
+                              task, states.REBOOT)
+            self.assertIn('fast_track_invalidated',
+                          task.node.driver_internal_info)
+
+    @mock.patch.object(fake.FakePower, 'reboot', autospec=True)
+    def test_failed_reboot_invalidation_survives_power_on(
+            self, mock_reboot, mock_get_power):
+        mock_get_power.return_value = states.POWER_ON
+        mock_reboot.side_effect = RuntimeError('rejected')
+        self.node.set_driver_internal_info('fast_track_invalidated', True)
+        self.node.save()
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            self.assertRaises(RuntimeError,
+                              conductor_utils.node_power_action,
+                              task, states.REBOOT)
+
+            # A later no-op power-on clears last_error. The invalidation
+            # must survive so the old agent cannot make fast-track eligible.
+            conductor_utils.node_power_action(task, states.POWER_ON)
+
+            self.assertIsNone(task.node.last_error)
+            self.assertIn('fast_track_invalidated',
+                          task.node.driver_internal_info)
+            self.assertFalse(conductor_utils.is_fast_track(task))
+
+    @mock.patch.object(fake.FakePower, 'reboot', autospec=True)
+    def test_successful_reboot_clears_fast_track_invalidation(
+            self, mock_reboot, mock_get_power):
+        mock_get_power.return_value = states.POWER_ON
+        self.node.set_driver_internal_info('fast_track_invalidated', True)
+        self.node.save()
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            conductor_utils.node_power_action(task, states.REBOOT)
+            self.assertNotIn('fast_track_invalidated',
+                             task.node.driver_internal_info)
+
     def test_is_fast_track_via_driver_info(self, mock_get_power):
         self.config(fast_track=False, group='deploy')
         mock_get_power.return_value = states.POWER_ON

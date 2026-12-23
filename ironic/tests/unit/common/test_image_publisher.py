@@ -12,6 +12,7 @@
 
 import os
 import shutil
+import tempfile
 from unittest import mock
 
 from ironic.common import exception
@@ -88,114 +89,193 @@ class LocalPublisherTestCase(db_base.DbTestCase):
         self.publisher = image_publisher.LocalPublisher('redfish')
 
     @mock.patch.object(utils, 'execute', autospec=True)
-    @mock.patch.object(os, 'chmod', autospec=True)
-    @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_local_link(
-            self, mock_mkdir, mock_link, mock_chmod, mock_execute):
-        url = self.publisher.publish('file.iso', 'boot.iso')
-        self.assertEqual(
-            'http://localhost/redfish/boot.iso', url)
-        mock_mkdir.assert_called_once_with('/httpboot/redfish', 0o755)
-        mock_link.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('file.iso', 0o644)
-        mock_execute.assert_called_once_with(
-            '/usr/sbin/restorecon', '-i', '-R', 'v', '/httpboot/redfish')
+    def test_publish_local_link(self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher('redfish')
+
+            url = publisher.publish(source, 'boot.iso')
+
+            published = os.path.join(tmp_dir, 'redfish', 'boot.iso')
+            self.assertEqual('http://localhost/redfish/boot.iso', url)
+            self.assertEqual(os.stat(source).st_ino,
+                             os.stat(published).st_ino)
+            mock_execute.assert_called_once_with(
+                '/usr/sbin/restorecon', '-i', '-R', 'v',
+                os.path.join(tmp_dir, 'redfish'))
 
     @mock.patch.object(utils, 'execute', autospec=True)
-    @mock.patch.object(os, 'chmod', autospec=True)
-    @mock.patch.object(shutil, 'copyfile', autospec=True)
-    @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_local_link_no_restorecon(
-            self, mock_mkdir, mock_link, mock_copyfile, mock_chmod,
-            mock_execute):
-        url = self.publisher.publish('file.iso', 'boot.iso')
-        self.assertEqual(
-            'http://localhost/redfish/boot.iso', url)
-        mock_mkdir.assert_called_once_with('/httpboot/redfish', 0o755)
-        mock_link.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('file.iso', 0o644)
-        mock_execute.return_value = FileNotFoundError
-        mock_copyfile.assert_not_called()
+    def test_publish_local_replaces_existing_image(self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher('redfish')
+            publisher.publish(source, 'boot.iso')
+
+            # The destination is now a hardlink to the source. Publishing
+            # again used to fail: the hardlink raised EEXIST and the copy
+            # fallback tried to copy the file onto itself.
+            publisher.publish(source, 'boot.iso')
+
+            published = os.path.join(tmp_dir, 'redfish', 'boot.iso')
+            self.assertTrue(os.path.exists(published))
+            self.assertEqual(os.stat(source).st_ino,
+                             os.stat(published).st_ino)
 
     @mock.patch.object(utils, 'execute', autospec=True)
-    @mock.patch.object(os, 'chmod', autospec=True)
-    @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_external_ip(
-            self, mock_mkdir, mock_link, mock_chmod, mock_execute):
-        self.config(external_http_url='http://non-local.host', group='deploy')
-        self.publisher = image_publisher.LocalPublisher(image_subdir='redfish')
-        url = self.publisher.publish('file.iso', 'boot.iso')
-        self.assertEqual(
-            'http://non-local.host/redfish/boot.iso', url)
-        mock_mkdir.assert_called_once_with('/httpboot/redfish', 0o755)
-        mock_link.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('file.iso', 0o644)
-        mock_execute.assert_called_once_with(
-            '/usr/sbin/restorecon', '-i', '-R', 'v', '/httpboot/redfish')
+    def test_publish_local_failed_replacement_preserves_existing(
+            self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('old image')
+            publisher = image_publisher.LocalPublisher('redfish')
+            publisher.publish(source, 'boot.iso')
+            published = os.path.join(tmp_dir, 'redfish', 'boot.iso')
+
+            self.assertRaises(
+                FileNotFoundError, publisher.publish,
+                os.path.join(tmp_dir, 'missing.iso'), 'boot.iso')
+
+            self.assertTrue(os.path.exists(published))
+            with open(published) as published_file:
+                self.assertEqual('old image', published_file.read())
 
     @mock.patch.object(utils, 'execute', autospec=True)
-    @mock.patch.object(os, 'chmod', autospec=True)
-    @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_external_ip_node_override(
-            self, mock_mkdir, mock_link, mock_chmod, mock_execute):
-        self.config(external_http_url='http://non-local.host', group='deploy')
-        override_url = "http://node.override.url"
-        self.publisher = image_publisher.LocalPublisher(
-            image_subdir='redfish', root_url=override_url)
-        url = self.publisher.publish('file.iso', 'boot.iso')
-        self.assertEqual(
-            'http://node.override.url/redfish/boot.iso', url)
-        mock_mkdir.assert_called_once_with('/httpboot/redfish', 0o755)
-        mock_link.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('file.iso', 0o644)
-        mock_execute.assert_called_once_with(
-            '/usr/sbin/restorecon', '-i', '-R', 'v', '/httpboot/redfish')
+    def test_publish_local_replaces_with_different_image(
+            self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            old_source = os.path.join(tmp_dir, 'old.iso')
+            with open(old_source, 'w') as old_file:
+                old_file.write('old image')
+            publisher = image_publisher.LocalPublisher('redfish')
+            publisher.publish(old_source, 'boot.iso')
+            published = os.path.join(tmp_dir, 'redfish', 'boot.iso')
 
-    @mock.patch.object(os, 'chmod', autospec=True)
-    @mock.patch.object(shutil, 'copyfile', autospec=True)
+            new_source = os.path.join(tmp_dir, 'new.iso')
+            with open(new_source, 'w') as new_file:
+                new_file.write('new image')
+            publisher.publish(new_source, 'boot.iso')
+
+            with open(old_source) as old_file:
+                self.assertEqual('old image', old_file.read())
+            with open(published) as published_file:
+                self.assertEqual('new image', published_file.read())
+            self.assertEqual(os.stat(new_source).st_ino,
+                             os.stat(published).st_ino)
+
+    @mock.patch.object(utils, 'execute', autospec=True)
+    def test_publish_local_source_is_destination(self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            publisher = image_publisher.LocalPublisher()
+            published = os.path.join(tmp_dir, 'boot.iso')
+            with open(published, 'w') as published_file:
+                published_file.write('image')
+
+            url = publisher.publish(published, 'boot.iso')
+
+            self.assertEqual('http://localhost/boot.iso', url)
+            self.assertTrue(os.path.exists(published))
+            with open(published) as published_file:
+                self.assertEqual('image', published_file.read())
+
+    @mock.patch.object(utils, 'execute', autospec=True)
+    def test_publish_local_link_no_restorecon(self, mock_execute):
+        mock_execute.side_effect = FileNotFoundError
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher('redfish')
+
+            url = publisher.publish(source, 'boot.iso')
+
+            self.assertEqual('http://localhost/redfish/boot.iso', url)
+            self.assertTrue(os.path.exists(
+                os.path.join(tmp_dir, 'redfish', 'boot.iso')))
+
+    @mock.patch.object(utils, 'execute', autospec=True)
+    def test_publish_external_ip(self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            self.config(external_http_url='http://non-local.host',
+                        group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher(
+                image_subdir='redfish')
+
+            url = publisher.publish(source, 'boot.iso')
+
+            self.assertEqual('http://non-local.host/redfish/boot.iso', url)
+
+    @mock.patch.object(utils, 'execute', autospec=True)
+    def test_publish_external_ip_node_override(self, mock_execute):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            self.config(external_http_url='http://non-local.host',
+                        group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher(
+                image_subdir='redfish', root_url='http://node.override.url')
+
+            url = publisher.publish(source, 'boot.iso')
+
+            self.assertEqual('http://node.override.url/redfish/boot.iso', url)
+
     @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_local_copy(self, mock_mkdir, mock_link,
-                                mock_copyfile, mock_chmod):
+    def test_publish_local_copy(self, mock_link):
         mock_link.side_effect = OSError()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            source = os.path.join(tmp_dir, 'source.iso')
+            with open(source, 'w') as source_file:
+                source_file.write('image')
+            publisher = image_publisher.LocalPublisher('redfish')
 
-        url = self.publisher.publish('file.iso', 'boot.iso')
+            url = publisher.publish(source, 'boot.iso')
 
-        self.assertEqual(
-            'http://localhost/redfish/boot.iso', url)
+            published = os.path.join(tmp_dir, 'redfish', 'boot.iso')
+            self.assertEqual('http://localhost/redfish/boot.iso', url)
+            with open(published) as published_file:
+                self.assertEqual('image', published_file.read())
 
-        mock_mkdir.assert_called_once_with('/httpboot/redfish', 0o755)
-
-        mock_copyfile.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('/httpboot/redfish/boot.iso',
-                                           0o644)
-
-    @mock.patch.object(os, 'chmod', autospec=True)
+    @mock.patch.object(utils, 'execute', autospec=True)
     @mock.patch.object(shutil, 'copyfile', autospec=True)
     @mock.patch.object(os, 'link', autospec=True)
-    @mock.patch.object(os, 'mkdir', autospec=True)
-    def test_publish_local_already_published(self, mock_mkdir, mock_link,
-                                             mock_copyfile, mock_chmod):
-        mock_link.side_effect = FileExistsError()
-        mock_copyfile.side_effect = shutil.SameFileError()
+    @mock.patch.object(os, 'chmod', autospec=True)
+    @mock.patch.object(os.path, 'samefile', autospec=True)
+    def test_publish_local_already_published(
+            self, mock_samefile, mock_chmod, mock_link, mock_copyfile,
+            mock_execute):
+        mock_samefile.return_value = True
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.config(http_root=tmp_dir, group='deploy')
+            public_dir = os.path.join(tmp_dir, 'redfish')
+            os.mkdir(public_dir)
+            published = os.path.join(public_dir, 'boot.iso')
+            with open(published, 'w') as published_file:
+                published_file.write('image')
 
-        url = self.publisher.publish('file.iso', 'boot.iso')
+            url = self.publisher.publish('file.iso', 'boot.iso')
 
-        self.assertEqual(
-            'http://localhost/redfish/boot.iso', url)
-        mock_copyfile.assert_called_once_with(
-            'file.iso', '/httpboot/redfish/boot.iso')
-        mock_chmod.assert_called_once_with('/httpboot/redfish/boot.iso',
-                                           0o644)
+            self.assertEqual('http://localhost/redfish/boot.iso', url)
+            mock_chmod.assert_called_once_with(published, 0o644)
+            mock_link.assert_not_called()
+            mock_copyfile.assert_not_called()
+            mock_execute.assert_not_called()
 
     @mock.patch.object(utils, 'unlink_without_raise', autospec=True)
     def test_unpublish_local(self, mock_unlink):

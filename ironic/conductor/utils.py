@@ -324,6 +324,9 @@ def node_power_action(task, new_state, timeout=None):
         if new_state in (states.POWER_OFF, states.SOFT_POWER_OFF,
                          states.REBOOT, states.SOFT_REBOOT):
             wipe_internal_info_on_power_off(node)
+            # The node is already in the requested state, so the old agent
+            # is gone and fast track can be evaluated normally again.
+            node.del_driver_internal_info('fast_track_invalidated')
             node.save()
         return
 
@@ -389,6 +392,11 @@ def node_power_action(task, new_state, timeout=None):
         # success!
         node['power_state'] = target_state
         node['target_power_state'] = states.NOSTATE
+        if new_state in (states.POWER_OFF, states.SOFT_POWER_OFF,
+                         states.REBOOT, states.SOFT_REBOOT):
+            # The power transition succeeded, so the old agent is gone and
+            # fast track can be evaluated normally again.
+            node.del_driver_internal_info('fast_track_invalidated')
         node.save()
         if node.instance_uuid:
             nova.power_update(
@@ -1358,7 +1366,12 @@ def fast_track_able(task):
             # NOTE: Firmware updates require proper cleanup (e.g., virtual
             # media ejection) and should not use fast-track.
             and not task.node.driver_internal_info.get('redfish_fw_updates')
-            and not task.node.driver_internal_info.get('firmware_updates'))
+            and not task.node.driver_internal_info.get('firmware_updates')
+            # Boot media was changed without powering the node off. The
+            # running agent still reflects the old media, so a reboot is
+            # required before fast-track can be used again.
+            and not task.node.driver_internal_info.get(
+                'fast_track_invalidated'))
 
 
 def value_within_timeout(value, timeout):

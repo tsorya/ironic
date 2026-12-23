@@ -1,0 +1,26 @@
+---
+fixes:
+  - |
+    The ``redfish-virtual-media`` and ``redfish-https`` boot interfaces now
+    support nodes with ``disable_power_off`` set. Previously the boot
+    interfaces powered the node off unconditionally, so deployments,
+    cleaning and rescue failed because the conductor refuses to power such
+    nodes off. The power-off is now skipped and the boot media is changed
+    while the node is running; the subsequent reboot, which is a warm reset
+    for these nodes, boots the new media.
+
+    The cleanup paths also keep the optical boot media and its backing
+    image in place for these nodes, because the ramdisk may still be
+    running from it at that point. Removing it would leave the running OS
+    without its boot device, the same failure mode as Launchpad bug
+    2160374. The media is replaced by the next ``prepare`` call, which arms
+    the boot device and is always followed by a reboot. Removable media and
+    config drives are only read at boot and are still cleaned up as before.
+    The local image publisher now stages a replacement in the destination
+    directory and atomically moves it into place. This avoids modifying the
+    old image through a hardlink and preserves it if linking or copying
+    fails. It also handles a source and destination that are the same file.
+
+    Replacing boot media without powering the node off also invalidates
+    fast-track until a successful power state change. Otherwise the still
+    running agent could make the caller skip the reboot into the new media.

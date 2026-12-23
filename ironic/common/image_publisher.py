@@ -14,6 +14,7 @@ import abc
 import os
 import os.path
 import shutil
+import tempfile
 from urllib import parse as urlparse
 
 from oslo_log import log
@@ -84,20 +85,43 @@ class LocalPublisher(AbstractPublisher):
 
         published_file = os.path.join(public_dir, file_name)
 
+        # If the source already is the published file, only fix its
+        # permissions. Otherwise stage the new image in a temporary
+        # directory on the same filesystem and atomically move it into
+        # place. This keeps the previous image available if linking or
+        # copying fails, and avoids modifying an existing hardlink's source
+        # inode.
         try:
-            os.link(source_path, published_file)
-            os.chmod(source_path, self.file_permission)
-            try:
-                utils.execute(
-                    '/usr/sbin/restorecon', '-i', '-R', 'v', public_dir)
-            except FileNotFoundError as exc:
-                LOG.debug(
-                    "Could not restore SELinux context on "
-                    "%(public_dir)s, restorecon command not found.\n"
-                    "Error: %(error)s",
-                    {'public_dir': public_dir,
-                        'error': exc})
+            same_file = os.path.samefile(source_path, published_file)
+        except OSError:
+            same_file = False
 
+        if same_file:
+            os.chmod(published_file, self.file_permission)
+        else:
+            self._replace_published_file(source_path, published_file)
+
+        if self.image_subdir:
+            return os.path.join(self.root_url, self.image_subdir, file_name)
+        else:
+            return os.path.join(self.root_url, file_name)
+
+    def _replace_published_file(self, source_path, published_file):
+        public_dir = os.path.dirname(published_file)
+        with tempfile.TemporaryDirectory(
+                dir=public_dir, ignore_cleanup_errors=True) as tmp_dir:
+            tmp_file = os.path.join(tmp_dir,
+                                    os.path.basename(published_file))
+            linked = self._link_or_copy(source_path, tmp_file, published_file)
+            os.chmod(tmp_file, self.file_permission)
+            os.replace(tmp_file, published_file)
+            if linked:
+                self._restorecon(public_dir)
+
+    @staticmethod
+    def _link_or_copy(source_path, tmp_file, published_file):
+        try:
+            os.link(source_path, tmp_file)
         except OSError as exc:
             LOG.debug(
                 "Could not hardlink image file %(image)s to public "
@@ -105,20 +129,20 @@ class LocalPublisher(AbstractPublisher):
                 "%(error)s", {'image': source_path,
                               'public': published_file,
                               'error': exc})
+            shutil.copyfile(source_path, tmp_file)
+            return False
+        return True
 
-            try:
-                shutil.copyfile(source_path, published_file)
-            except shutil.SameFileError:
-                LOG.debug('Image %(image)s is already published at '
-                          '%(public)s',
-                          {'image': source_path,
-                           'public': published_file})
-            os.chmod(published_file, self.file_permission)
-
-        if self.image_subdir:
-            return os.path.join(self.root_url, self.image_subdir, file_name)
-        else:
-            return os.path.join(self.root_url, file_name)
+    @staticmethod
+    def _restorecon(public_dir):
+        try:
+            utils.execute('/usr/sbin/restorecon', '-i', '-R', 'v', public_dir)
+        except FileNotFoundError as exc:
+            LOG.debug(
+                "Could not restore SELinux context on "
+                "%(public_dir)s, restorecon command not found.\n"
+                "Error: %(error)s",
+                {'public_dir': public_dir, 'error': exc})
 
     def unpublish(self, file_name):
         published_file = os.path.join(

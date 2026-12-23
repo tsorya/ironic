@@ -1055,6 +1055,60 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
             self.assertTrue(task.node.driver_internal_info[
                 'agent_secret_token_pregenerated'])
 
+    @mock.patch.object(manager_utils, 'is_fast_track', lambda task: True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_set_boot_device',
+                       autospec=True)
+    @mock.patch.object(image_utils, 'prepare_deploy_iso', autospec=True)
+    @mock.patch.object(redfish_boot, '_has_vmedia_device', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(redfish_boot, '_insert_vmedia', autospec=True)
+    @mock.patch.object(redfish_boot, '_select_transport_protocol',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_detect_supported_transport_protocols',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_parse_driver_info', autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, 'boot_mode_utils', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_prepare_ramdisk_fast_track_disable_power_off_invalidates_agent(
+            self, mock_system, mock_boot_mode_utils, mock_node_power_action,
+            mock__parse_driver_info, mock_detect_protocols,
+            mock_select_protocol, mock__insert_vmedia, mock__eject_vmedia,
+            mock__has_vmedia_device,
+            mock_prepare_deploy_iso, mock_node_set_boot_device):
+        managers = mock_system.return_value.managers
+        mock_detect_protocols.return_value = ['HTTP']
+        mock_select_protocol.return_value = 'HTTP'
+        mock__has_vmedia_device.return_value = False
+        self.node.disable_power_off = True
+        self.node.set_driver_internal_info('agent_url', 'http://old-agent')
+        self.node.set_driver_internal_info('agent_cached_deploy_steps',
+                                           [{'step': 'old'}])
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            task.node.provision_state = states.DEPLOYING
+            mock__parse_driver_info.return_value = {}
+            mock_prepare_deploy_iso.return_value = 'image-url'
+
+            task.driver.boot.prepare_ramdisk(task, {})
+
+            # The media must be replaced, but the node must not be powered
+            # off. Fast track must be invalidated so the caller reboots into
+            # the new media instead of continuing with the running agent.
+            mock_node_power_action.assert_not_called()
+            mock__eject_vmedia.assert_called_once_with(
+                task, managers, sushy.VIRTUAL_MEDIA_CD)
+            mock__insert_vmedia.assert_called_once_with(
+                task, managers, 'image-url', sushy.VIRTUAL_MEDIA_CD,
+                username=None, password=None)
+            self.assertTrue(task.node.driver_internal_info[
+                'fast_track_invalidated'])
+            self.assertNotIn('agent_url', task.node.driver_internal_info)
+            self.assertNotIn('agent_cached_deploy_steps',
+                             task.node.driver_internal_info)
+
     @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
     @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
     @mock.patch.object(image_utils, 'cleanup_floppy_image', autospec=True)
@@ -1111,6 +1165,129 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
                 task, states.POWER_OFF)
             mock_eject_all.assert_called_once_with(task.driver.boot, task)
             self.assertEqual(['power_off', 'eject'], call_order)
+
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_validate_vendor', autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_set_boot_device',
+                       autospec=True)
+    @mock.patch.object(image_utils, 'prepare_deploy_iso', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(redfish_boot, '_insert_vmedia', autospec=True)
+    @mock.patch.object(redfish_boot, '_select_transport_protocol',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_detect_supported_transport_protocols',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, '_parse_driver_info', autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, 'boot_mode_utils', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_prepare_ramdisk_disable_power_off(
+            self, mock_system, mock_boot_mode_utils, mock_node_power_action,
+            mock__parse_driver_info, mock_detect_protocols,
+            mock_select_protocol, mock__insert_vmedia, mock__eject_vmedia,
+            mock_prepare_deploy_iso, mock_node_set_boot_device,
+            mock_validate_vendor):
+
+        managers = mock_system.return_value.managers
+        mock_detect_protocols.return_value = ['HTTP', 'HTTPS']
+        mock_select_protocol.return_value = 'HTTPS'
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            task.node.provision_state = states.DEPLOYING
+
+            mock__parse_driver_info.return_value = {}
+            mock_prepare_deploy_iso.return_value = 'image-url'
+
+            task.driver.boot.prepare_ramdisk(task, {})
+
+            # The node must not be powered off, the caller reboots it.
+            mock_node_power_action.assert_not_called()
+
+            mock__eject_vmedia.assert_called_once_with(
+                task, managers, sushy.VIRTUAL_MEDIA_CD)
+            mock__insert_vmedia.assert_called_once_with(
+                task, managers, 'image-url', sushy.VIRTUAL_MEDIA_CD,
+                username=None, password=None)
+            mock_node_set_boot_device.assert_called_once_with(
+                task, boot_devices.CDROM, False)
+            mock_boot_mode_utils.sync_boot_mode.assert_called_once_with(task)
+
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_eject_all', autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
+                       autospec=True)
+    def test_clean_up_ramdisk_disable_power_off(
+            self, mock_node_power_action, mock_eject_all):
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.node.provision_state = states.DEPLOYING
+
+            task.driver.boot.clean_up_ramdisk(task)
+
+            mock_node_power_action.assert_not_called()
+            mock_eject_all.assert_called_once_with(task.driver.boot, task)
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_eject_all_disable_power_off_keeps_boot_media(
+            self, mock_get_system, mock_eject_vmedia, mock_cleanup_iso):
+        # A protected node may still be running from its boot CD. The CD
+        # and its backing image must be kept until the next prepare.
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.driver.boot._eject_all(task)
+
+            mock_eject_vmedia.assert_not_called()
+            mock_cleanup_iso.assert_not_called()
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_eject_all_disable_power_off_still_cleans_removable(
+            self, mock_get_system, mock_cleanup_iso):
+        # Removable media and config drives are only read at boot and must
+        # still be cleaned for protected nodes.
+        self.node.disable_power_off = True
+        self.node.driver_info = dict(self.node.driver_info,
+                                     config_via_removable=True)
+        self.node.save()
+        managers = mock_get_system.return_value.managers
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            with mock.patch.object(redfish_boot, '_eject_vmedia',
+                                   autospec=True) as mock_eject_vmedia:
+                task.driver.boot._eject_all(task)
+
+            mock_cleanup_iso.assert_not_called()
+            self.assertEqual(
+                [mock.call(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK),
+                 mock.call(task, managers, sushy.VIRTUAL_MEDIA_FLOPPY)],
+                mock_eject_vmedia.call_args_list)
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    def test_eject_all_normal_node_ejects_boot_media(
+            self, mock_eject_vmedia, mock_get_system, mock_cleanup_iso):
+        # Ordinary nodes keep the existing behavior: eject the CD and
+        # remove the backing image.
+        self.node.disable_power_off = False
+        self.node.save()
+        managers = mock_get_system.return_value.managers
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.driver.boot._eject_all(task)
+
+            mock_eject_vmedia.assert_called_once_with(
+                task, managers, sushy.VIRTUAL_MEDIA_CD)
+            mock_cleanup_iso.assert_called_once_with(task)
 
     @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
                        '_eject_all', autospec=True)
@@ -2636,6 +2813,57 @@ class RedfishHTTPBootTestCase(db_base.DbTestCase):
             mock_boot_mode_utils.sync_boot_mode.assert_called_once_with(task)
             self.assertTrue(task.node.driver_internal_info[
                 'agent_secret_token_pregenerated'])
+
+    @mock.patch.object(redfish_boot.manager_utils, 'node_set_boot_device',
+                       autospec=True)
+    @mock.patch.object(image_utils, 'prepare_deploy_iso', autospec=True)
+    @mock.patch.object(redfish_boot, '_parse_driver_info', autospec=True)
+    @mock.patch.object(redfish_boot.manager_utils, 'node_power_action',
+                       autospec=True)
+    @mock.patch.object(redfish_boot, 'boot_mode_utils', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_prepare_ramdisk_disable_power_off(
+            self, mock_system, mock_boot_mode_utils, mock_node_power_action,
+            mock__parse_driver_info,
+            mock_prepare_deploy_iso, mock_node_set_boot_device):
+
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            task.node.provision_state = states.DEPLOYING
+
+            mock__parse_driver_info.return_value = {}
+            mock_prepare_deploy_iso.return_value = 'image-url'
+
+            task.driver.boot.prepare_ramdisk(task, {})
+
+            mock_node_power_action.assert_not_called()
+            mock_node_set_boot_device.assert_called_once_with(
+                task, boot_devices.UEFIHTTP, False)
+            self.assertEqual('image-url',
+                             task.node.driver_internal_info.get(
+                                 'redfish_uefi_http_url'))
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    def test_clean_up_disable_power_off_keeps_iso(self, mock_cleanup_iso):
+        self.node.disable_power_off = True
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.driver.boot._clean_up(task)
+
+            mock_cleanup_iso.assert_not_called()
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    def test_clean_up_normal_node_removes_iso(self, mock_cleanup_iso):
+        self.node.disable_power_off = False
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            task.driver.boot._clean_up(task)
+
+            mock_cleanup_iso.assert_called_once_with(task)
 
     @mock.patch.object(deploy_utils, 'get_boot_option', lambda node: 'ramdisk')
     def test_parse_driver_info_ramdisk(self):
