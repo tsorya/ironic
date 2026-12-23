@@ -76,6 +76,41 @@ class RedfishPowerTestCase(db_base.DbTestCase):
                 mock_get_system.assert_called_once_with(task.node)
                 mock_get_system.reset_mock()
 
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_get_power_state_requires_standby_offline(self, mock_get_system):
+        self.node.driver_info = dict(
+            self.node.driver_info, redfish_require_standby_offline=True)
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=True) as task:
+            mock_get_system.return_value = mock.Mock(
+                power_state=sushy.SYSTEM_POWER_STATE_OFF,
+                status=mock.Mock(state=sushy.State.ENABLED),
+                boot_progress=mock.Mock(oem_last_state='OsIsRunning'))
+            self.assertEqual(states.POWER_ON,
+                             task.driver.power.get_power_state(task))
+
+            mock_get_system.return_value = mock.Mock(
+                power_state=sushy.SYSTEM_POWER_STATE_OFF,
+                status=mock.Mock(state=sushy.State.STANDBY_OFFLINE),
+                boot_progress=mock.Mock(oem_last_state='OsIsRunning'))
+            self.assertEqual(states.POWER_OFF,
+                             task.driver.power.get_power_state(task))
+
+            mock_get_system.return_value = mock.Mock(
+                power_state=sushy.PowerState.PAUSED,
+                status=mock.Mock(state=sushy.State.ENABLED),
+                boot_progress=mock.Mock(oem_last_state='LowPowerStandby'))
+            self.assertEqual(states.POWER_OFF,
+                             task.driver.power.get_power_state(task))
+
+            mock_get_system.return_value = mock.Mock(
+                power_state=sushy.SYSTEM_POWER_STATE_ON,
+                status=mock.Mock(state=sushy.State.ENABLED),
+                boot_progress=mock.Mock(oem_last_state='OsIsRunning'))
+            self.assertEqual(states.POWER_ON,
+                             task.driver.power.get_power_state(task))
+
     @mock.patch.object(lc.BackOffLoopingCall, '_sleep', autospec=True)
     @mock.patch('time.sleep', autospec=True)
     @mock.patch.object(redfish_mgmt.RedfishManagement, 'restore_boot_device',
@@ -326,6 +361,34 @@ class RedfishPowerTestCase(db_base.DbTestCase):
                     task.driver.power.set_power_state, task, target_state)
 
             fake_system.reset_mock()
+
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_set_power_state_conflict_requires_standby_offline(
+            self, mock_get_system):
+        """A DPU reporting Off with a running OS is not powered off."""
+        self.node.driver_info = dict(
+            self.node.driver_info, redfish_require_standby_offline=True)
+        self.node.save()
+        fake_system = mock_get_system.return_value
+
+        mock_response = mock.Mock(status_code=409)
+        mock_response.json.return_value = {
+            'error': {
+                'message': 'Server is already powered OFF.',
+            }
+        }
+        fake_system.reset_system.side_effect = sushy.exceptions.HTTPError(
+            method='POST', url='test', response=mock_response)
+        fake_system.power_state = sushy.SYSTEM_POWER_STATE_OFF
+        fake_system.status = mock.Mock(state=sushy.State.ENABLED)
+        fake_system.boot_progress = mock.Mock(oem_last_state='OsIsRunning')
+
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaises(
+                sushy.exceptions.HTTPError,
+                task.driver.power.set_power_state, task,
+                states.SOFT_POWER_OFF)
 
     @mock.patch.object(redfish_power.LOG, 'warning', autospec=True)
     @mock.patch.object(redfish_utils, 'get_system', autospec=True)

@@ -55,6 +55,21 @@ TARGET_STATE_MAP = {
 }
 
 
+def _get_power_state(node, system):
+    if node.driver_info.get('redfish_require_standby_offline'):
+        # Some DPUs report PowerState=Off while their Arm OS is still
+        # running. For those devices, only trust the purpose-built
+        # offline signals.
+        status = getattr(system, 'status', None)
+        if (status is not None
+                and status.state == sushy.State.STANDBY_OFFLINE):
+            return states.POWER_OFF
+        if system.power_state == sushy.PowerState.PAUSED:
+            return states.POWER_OFF
+        return states.POWER_ON
+    return GET_POWER_STATE_MAP.get(system.power_state)
+
+
 def _set_power_state(task, system, power_state, timeout=None):
     """An internal helper to set a power state on the system.
 
@@ -129,7 +144,7 @@ class RedfishPower(base.PowerInterface):
         :raises: RedfishError on an error from the Sushy library
         """
         system = redfish_utils.get_system(task.node)
-        return GET_POWER_STATE_MAP.get(system.power_state)
+        return _get_power_state(task.node, system)
 
     @task_manager.require_exclusive_lock
     def set_power_state(self, task, power_state, timeout=None):
@@ -171,11 +186,14 @@ class RedfishPower(base.PowerInterface):
                                 {'node': task.node.uuid,
                                  'error': refresh_error})
 
-                current_state = GET_POWER_STATE_MAP.get(system.power_state)
+                current_state = _get_power_state(task.node, system)
 
                 # If current state is undetermined, check for hints in the
-                # error message.
-                if current_state is None:
+                # error message. Devices that require explicit offline
+                # signals must not be treated as off based on the message.
+                if (current_state is None
+                        and not task.node.driver_info.get(
+                            'redfish_require_standby_offline')):
                     error_msg = str(e).lower()
                     if (target_state == states.POWER_OFF
                         and ('host is powered off' in error_msg
@@ -215,7 +233,7 @@ class RedfishPower(base.PowerInterface):
         :raises: RedfishError on an error from the Sushy library
         """
         system = redfish_utils.get_system(task.node)
-        current_power_state = GET_POWER_STATE_MAP.get(system.power_state)
+        current_power_state = _get_power_state(task.node, system)
 
         try:
             if current_power_state == states.POWER_ON:
