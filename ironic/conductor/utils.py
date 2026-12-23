@@ -284,7 +284,7 @@ def _can_skip_state_change(task, new_state):
 
 
 @task_manager.require_exclusive_lock
-def node_power_action(task, new_state, timeout=None):
+def node_power_action(task, new_state, timeout=None, force=False):
     """Change power state or reset for a node.
 
     Perform the requested power action if the transition is required.
@@ -293,6 +293,8 @@ def node_power_action(task, new_state, timeout=None):
     :param new_state: Any power state from ironic.common.states.
     :param timeout: timeout (in seconds) positive integer (> 0) for any
       power state. ``None`` indicates to use default timeout.
+    :param force: if True, perform the power action even when the node
+      already reports the requested power state.
     :raises: InvalidParameterValue when the wrong state is specified
              or the wrong driver info is specified.
     :raises: StorageError when a failure occurs updating the node's
@@ -317,7 +319,7 @@ def node_power_action(task, new_state, timeout=None):
                   "flag set", node.uuid)
         raise exception.PowerStateFailure(pstate=new_state)
 
-    if _can_skip_state_change(task, new_state):
+    if not force and _can_skip_state_change(task, new_state):
         # NOTE(TheJulia): Even if we are not changing the power state,
         # we need to wipe the token out, just in case for some reason
         # the power was turned off outside of our interaction/management.
@@ -361,8 +363,9 @@ def node_power_action(task, new_state, timeout=None):
         if new_state != states.REBOOT:
             if new_state == states.POWER_ON and parent_power_needed:
                 _handle_child_power_on(task, target_state, timeout)
-            if new_state == states.POWER_OFF:
-                _handle_child_power_off(task, target_state, timeout)
+            if new_state in (states.POWER_OFF, states.SOFT_POWER_OFF):
+                _handle_child_power_off(task, target_state, timeout,
+                                        new_state)
             # Parent/Child dependencies handled, we can take care of
             # the original node now.
             task.driver.power.set_power_state(task, new_state, timeout=timeout)
@@ -438,7 +441,7 @@ def _handle_child_power_on(task, target_state, timeout):
             node_power_action(pn_task, target_state, timeout)
 
 
-def _handle_child_power_off(task, target_state, timeout):
+def _handle_child_power_off(task, target_state, timeout, parent_action):
     """Actions related to powering off child nodes."""
     child_nodes = task.node.list_child_node_ids(exclude_dedicated_power=True)
     cn_tasks = []
@@ -449,12 +452,44 @@ def _handle_child_power_off(task, target_state, timeout):
             cn_task = task_manager.acquire(
                 task.context, child, shared=True,
                 purpose='child node power off')
-            if (cn_task.driver.power.get_power_state(cn_task)
-                != states.POWER_OFF):
+            if (parent_action == states.SOFT_POWER_OFF
+                    and not cn_task.node.driver_info.get(
+                        'child_power_off_with_parent', False)):
+                # Soft parent power-off leaves the hardware powered, so
+                # preserve the historical behavior of leaving children alone
+                # unless they explicitly opt in.
+                cn_task.release_resources()
+                continue
+            action = cn_task.node.driver_info.get(
+                'child_power_off_action', states.POWER_OFF)
+            if action not in (states.POWER_OFF, states.SOFT_POWER_OFF):
+                raise exception.InvalidParameterValue(
+                    _('Invalid child_power_off_action %(action)s for node '
+                      '%(node)s') % {'action': action,
+                                     'node': cn_task.node.uuid})
+            if action == states.SOFT_POWER_OFF:
+                supported = (
+                    cn_task.driver.power.get_supported_power_states(cn_task))
+                if states.SOFT_POWER_OFF not in supported:
+                    raise exception.InvalidParameterValue(
+                        _('Child node %(node)s does not support soft power '
+                          'off') % {'node': cn_task.node.uuid})
+                # A BMC can report the child as off while its OS is still
+                # running. Always issue the graceful action.
                 cn_task.upgrade_lock()
-                cn_tasks.append(cn_task)
-        for cn_task in cn_tasks:
-            node_power_action(cn_task, target_state, timeout)
+                cn_tasks.append((cn_task, action))
+            elif (cn_task.driver.power.get_power_state(cn_task)
+                  != states.POWER_OFF):
+                cn_task.upgrade_lock()
+                cn_tasks.append((cn_task, action))
+        for cn_task, action in cn_tasks:
+            if action == states.SOFT_POWER_OFF:
+                node_power_action(
+                    cn_task, action,
+                    timeout=timeout or CONF.conductor.soft_power_off_timeout,
+                    force=True)
+            else:
+                node_power_action(cn_task, action, timeout)
     except exception.NodeLocked as e:
         LOG.error(
             'Cannot power off child node %(cn)s '
@@ -469,7 +504,7 @@ def _handle_child_power_off(task, target_state, timeout):
         raise exception.ChildNodeLocked(
             node=task.node.uuid, child=cn_task.node.uuid)
     finally:
-        for cn_task in cn_tasks:
+        for cn_task, _action in cn_tasks:
             # We don't need to do anything else with the child node,
             # and we need to release the child task's lock.
             cn_task.release_resources()

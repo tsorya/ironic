@@ -882,6 +882,287 @@ class NodePowerActionTestCase(db_base.DbTestCase):
         self.assertIsNone(node['target_power_state'])
         self.assertIsNone(node['last_error'])
 
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_power_off_parent_soft_child(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+        calls = []
+
+        def record_power_action(power, task, power_state, timeout=None):
+            calls.append((task.node.uuid, power_state))
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = record_power_action
+
+        conductor_utils.node_power_action(task, states.POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_OFF, parent['power_state'])
+        self.assertEqual(states.POWER_OFF, node['power_state'])
+        self.assertIn((node.uuid, states.SOFT_POWER_OFF), calls)
+
+    @mock.patch.object(fake.FakePower, 'get_supported_power_states',
+                       autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_power_off_parent_soft_child_unsupported(
+            self, get_power_mock, supported_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+        supported_mock.return_value = [states.POWER_ON, states.POWER_OFF,
+                                       states.REBOOT]
+
+        self.assertRaises(exception.InvalidParameterValue,
+                          conductor_utils.node_power_action,
+                          task, states.POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_ON, parent['power_state'])
+        self.assertEqual(states.POWER_ON, node['power_state'])
+
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_power_off_parent_soft_child_failure(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+
+        def fail_soft_power_off(power, task, power_state, timeout=None):
+            if (task.node.uuid == node.uuid
+                    and power_state == states.SOFT_POWER_OFF):
+                raise exception.PowerStateFailure(pstate=power_state)
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = fail_soft_power_off
+
+        self.assertRaises(exception.PowerStateFailure,
+                          conductor_utils.node_power_action,
+                          task, states.POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_ON, parent['power_state'])
+        self.assertEqual(states.POWER_ON, node['power_state'])
+
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_power_off_parent_soft_child_reported_off(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+
+        def get_power_state(power, task, *args):
+            if task.node.uuid == parent.uuid:
+                return states.POWER_ON
+            return states.POWER_OFF
+
+        get_power_mock.side_effect = get_power_state
+        calls = []
+
+        def record_power_action(power, task, power_state, timeout=None):
+            calls.append((task.node.uuid, power_state))
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = record_power_action
+
+        conductor_utils.node_power_action(task, states.POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_OFF, parent['power_state'])
+        self.assertEqual(states.POWER_OFF, node['power_state'])
+        self.assertIn((node.uuid, states.SOFT_POWER_OFF), calls)
+
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_soft_power_off_parent_child_remains(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+        calls = []
+
+        def record_power_action(power, task, power_state, timeout=None):
+            calls.append((task.node.uuid, power_state))
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = record_power_action
+
+        conductor_utils.node_power_action(task, states.SOFT_POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_OFF, parent['power_state'])
+        self.assertEqual(states.POWER_ON, node['power_state'])
+        self.assertNotIn((node.uuid, states.SOFT_POWER_OFF), calls)
+
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_soft_power_off_parent_soft_child(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF,
+                         'child_power_off_with_parent': True})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+        calls = []
+
+        def record_power_action(power, task, power_state, timeout=None):
+            calls.append((task.node.uuid, power_state))
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = record_power_action
+
+        conductor_utils.node_power_action(task, states.SOFT_POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_OFF, parent['power_state'])
+        self.assertEqual(states.POWER_OFF, node['power_state'])
+        self.assertIn((node.uuid, states.SOFT_POWER_OFF), calls)
+
+    @mock.patch.object(fake.FakePower, 'set_power_state', autospec=True)
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_node_power_action_soft_power_off_parent_soft_child_failure(
+            self, get_power_mock, set_power_mock):
+        parent = obj_utils.create_test_node(
+            self.context,
+            name="parent",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON)
+
+        node = obj_utils.create_test_node(
+            self.context,
+            name="child",
+            uuid=uuidutils.generate_uuid(),
+            driver='fake-hardware',
+            power_state=states.POWER_ON,
+            parent_node=parent.uuid,
+            driver_info={'has_dedicated_power_supply': False,
+                         'child_power_off_action': states.SOFT_POWER_OFF,
+                         'child_power_off_with_parent': True})
+
+        task = task_manager.TaskManager(self.context, parent.uuid)
+        get_power_mock.return_value = states.POWER_ON
+
+        def fail_soft_power_off(power, task, power_state, timeout=None):
+            if (task.node.uuid == node.uuid
+                    and power_state == states.SOFT_POWER_OFF):
+                raise exception.PowerStateFailure(pstate=power_state)
+            task.node.power_state = power_state
+
+        set_power_mock.side_effect = fail_soft_power_off
+
+        self.assertRaises(exception.PowerStateFailure,
+                          conductor_utils.node_power_action,
+                          task, states.SOFT_POWER_OFF)
+
+        node.refresh()
+        parent.refresh()
+        self.assertEqual(states.POWER_ON, parent['power_state'])
+        self.assertEqual(states.POWER_ON, node['power_state'])
+
     @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
     def test_node_power_action_power_off_parent_child_remains(
             self, get_power_mock):
